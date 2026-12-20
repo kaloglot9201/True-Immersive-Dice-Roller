@@ -1,0 +1,200 @@
+// Library
+const MAX_CACHE = 10;
+
+function hash32(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function normalizeForHash(line) {
+  let s = line.toLowerCase().trim();
+  s = s.replace(/^>\s*you\s+say,?\s*/i, '');
+  s = s.replace(/^>\s*you\s+/i, '');
+  s = s.replace(/["'.,!?;:()\[\]—–-]+/g, ' ');
+  s = s.replace(/\b(i|me|you)\b/g, 'actor');
+  s = s.replace(/\b(my|your)\b/g, 'actor_pos');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+function cacheRoll(key, value) {
+  if (!state.diceCache) state.diceCache = {};
+  if (!state.diceOrder) state.diceOrder = [];
+
+  state.diceOrder = state.diceOrder.filter(k => k !== key);
+  state.diceOrder.push(key);
+  state.diceCache[key] = value;
+
+  while (state.diceOrder.length > MAX_CACHE) {
+    const oldest = state.diceOrder.shift();
+    delete state.diceCache[oldest];
+  }
+}
+
+function addToLog(rolls) {
+  if (!state.diceLog) state.diceLog = [];
+  for (const r of rolls) state.diceLog.push(r);
+  while (state.diceLog.length > MAX_CACHE) state.diceLog.shift();
+}
+
+function renderLog() {
+  if (!state.diceLog || state.diceLog.length === 0) return '';
+  return state.diceLog
+    .map((entry, i) => `${i + 1}------------\n${entry}`)
+    .join('\n');
+}
+
+function parseAndRoll(input, formulaStart) {
+  const diceRegex = /(\d+)d(\d+)(?:([kd])(\d+))?/y;
+  diceRegex.lastIndex = formulaStart;
+
+  const baseMatch = diceRegex.exec(input);
+  if (!baseMatch) return null;
+
+  const count = parseInt(baseMatch[1], 10);
+  const sides = parseInt(baseMatch[2], 10);
+  const mode = baseMatch[3];
+  const modeVal = baseMatch[4] ? parseInt(baseMatch[4], 10) : 0;
+
+  if (count <= 0 || sides <= 0 || count > 100 || sides > 1000) return null;
+
+  let cursor = diceRegex.lastIndex;
+  const modRegex = /\s*([+-])\s*(\d+)/y;
+  const modList = [];
+
+  while (true) {
+    modRegex.lastIndex = cursor;
+    const modMatch = modRegex.exec(input);
+    if (!modMatch) break;
+
+    modList.push({ sign: modMatch[1], val: parseInt(modMatch[2], 10) });
+    cursor = modRegex.lastIndex;
+  }
+
+  const boundaryCheck = /(?=$|[^a-zA-Z0-9_])/y;
+  boundaryCheck.lastIndex = cursor;
+  if (!boundaryCheck.test(input)) return null;
+
+  const rawFormula = input.slice(formulaStart, cursor).trim();
+
+  const rolls = [];
+  for (let i = 0; i < count; i++) {
+    rolls.push(Math.floor(Math.random() * sides) + 1);
+  }
+
+  let kept = [...rolls];
+  if (mode === 'k') {
+    kept.sort((a, b) => b - a);
+    kept = kept.slice(0, Math.min(modeVal, kept.length));
+  } else if (mode === 'd') {
+    kept.sort((a, b) => b - a);
+    kept = kept.slice(Math.min(modeVal, kept.length));
+  }
+
+  let total = kept.reduce((sum, val) => sum + val, 0);
+  let modStr = '';
+
+  for (const m of modList) {
+    total += m.sign === '+' ? m.val : -m.val;
+    modStr += ` ${m.sign}${m.val}`;
+  }
+
+  const formatted = `(system: ${rawFormula} [${kept.join(', ')}]${modStr} | Result: ${total})`;
+
+  return { formatted, endIndex: cursor };
+}
+
+function processLineDice(line) {
+  const triggerRegex = /\s*!roll\s+(?=\d+d\d+)/gi;
+  let match;
+  const rollsResults = [];
+  let workingLine = line;
+  let offset = 0;
+
+  while ((match = triggerRegex.exec(line)) !== null) {
+    const formulaStart = match.index + match[0].length;
+    const rolled = parseAndRoll(line, formulaStart);
+
+    if (rolled) {
+      const cutStart = match.index - offset;
+      const cutEnd = rolled.endIndex - offset;
+
+      workingLine = workingLine.slice(0, cutStart) + workingLine.slice(cutEnd);
+      rollsResults.push(rolled.formatted);
+
+      offset += (rolled.endIndex - match.index);
+      triggerRegex.lastIndex = rolled.endIndex;
+    } else if (triggerRegex.lastIndex <= match.index) {
+      triggerRegex.lastIndex = match.index + 1;
+    }
+  }
+
+  if (rollsResults.length > 0) {
+    const normalized = normalizeForHash(workingLine);
+    if (normalized) {
+      cacheRoll(hash32(normalized), rollsResults.join(' '));
+    }
+    addToLog(rollsResults);
+  }
+
+  return workingLine;
+}
+
+function processInputDice(text) {
+  let cleanText = text;
+
+  const clearRegex = /\s*!clearrolls\b/gi;
+  if (clearRegex.test(cleanText)) {
+    delete state.diceCache;
+    delete state.diceOrder;
+    delete state.diceLog;
+    cleanText = cleanText.replace(clearRegex, '');
+  }
+
+  if (!state.diceCache) state.diceCache = {};
+
+  const lines = cleanText.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    lines[i] = processLineDice(lines[i]);
+  }
+
+  const log = renderLog();
+  if (log) state.message = log;
+
+  return lines.join('\n');
+}
+
+function injectContextDice(text) {
+  if (!state.diceCache) return text;
+
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const normalized = normalizeForHash(lines[i]);
+    if (!normalized) continue;
+
+    const cached = state.diceCache[hash32(normalized)];
+    if (cached) {
+      const trimmedEnd = lines[i].replace(/\s+$/, '');
+      lines[i] = trimmedEnd + (trimmedEnd.length > 0 ? ' ' : '') + cached;
+    }
+  }
+
+  return lines.join('\n');
+}
+
+// Input
+const modifier = (text) => {
+  return { text: processInputDice(text) };
+};
+
+modifier(text);
+
+// Context
+const modifier = (text) => {
+  return { text: injectContextDice(text) };
+};
+
+modifier(text);
